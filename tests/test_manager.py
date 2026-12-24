@@ -93,6 +93,36 @@ class TestModuleServerProbe:
         ):
             assert mod._get_server_port(testing=False) == 6601
 
+    def test_aw_server_uses_python_server_host(self):
+        mod = Module("aw-server", Path("/usr/bin/aw-server"), "system")
+
+        with (
+            patch("aw_qt.config._read_aw_server_host", return_value="::1"),
+            patch("aw_qt.config._read_server_rust_host", return_value="127.0.0.2"),
+        ):
+            assert mod._get_server_host(testing=False) == "::1"
+
+    def test_server_host_defaults(self):
+        aw = Module("aw-server", Path("/usr/bin/aw-server"), "system")
+        rust = Module("aw-server-rust", Path("/usr/bin/aw-server-rust"), "system")
+
+        assert aw._get_server_host(testing=True) == "localhost"
+        assert rust._get_server_host(testing=True) == "127.0.0.1"
+
+    def test_server_address_combines_host_and_port(self):
+        mod = Module("aw-server", Path("/usr/bin/aw-server"), "system")
+
+        with (
+            patch.object(mod, "_get_server_port", return_value=5600),
+            patch.object(mod, "_get_server_host", return_value="::1"),
+        ):
+            assert mod.get_server_address(testing=False) == ("::1", 5600)
+
+    def test_non_server_module_has_no_server_address(self):
+        mod = Module("aw-watcher-afk", Path("/usr/bin/aw-watcher-afk"), "system")
+
+        assert mod.get_server_address(testing=False) is None
+
     def test_probe_external_server_closes_response(self):
         mod = Module("aw-server", Path("/usr/bin/aw-server"), "system")
         response = MagicMock()
@@ -240,6 +270,22 @@ class TestGetUnexpectedStops:
         unexpected = mgr.get_unexpected_stops()
         assert len(unexpected) == 1
         assert unexpected[0].name == "aw-test"
+
+    def test_failed_status_check_does_not_hide_later_crashes(self, caplog):
+        from aw_qt.manager import Manager
+
+        with patch.object(Manager, "discover_modules"):
+            mgr = Manager(testing=True)
+        server = Module("aw-server", Path("/system/aw-server"), "system")
+        watcher = Module("aw-watcher-afk", Path("/bundled/aw-watcher-afk"), "bundled")
+        server.started = watcher.started = True
+        mgr.modules = [server, watcher]
+        with patch.object(server, "is_alive", side_effect=ValueError("invalid port")):
+            assert mgr.get_unexpected_stops() == [watcher]
+            assert mgr.get_unexpected_stops() == [watcher]
+        assert server.started is True  # Unknown status is not a confirmed crash.
+        assert "aw-server" in caplog.text
+        assert "invalid port" in caplog.text
 
     def test_ignores_intentionally_stopped(self):
         from aw_qt.manager import Manager

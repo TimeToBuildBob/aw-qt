@@ -532,6 +532,27 @@ class Module:
                 return _read_aw_server_port(profile) or default_port
             return _read_server_rust_port(profile) or default_port
 
+    def _get_server_host(self, testing: bool) -> Optional[str]:
+        if self.name not in ("aw-server", "aw-server-rust"):
+            return None
+
+        from .config import _read_aw_server_host, _read_server_rust_host, _spawn_env_lock
+        from .profile import profile_from_env
+
+        with _spawn_env_lock:
+            profile = profile_from_env(testing)
+            if self.name == "aw-server":
+                return _read_aw_server_host(profile) or "localhost"
+            return _read_server_rust_host(profile) or "127.0.0.1"
+
+    def get_server_address(self, testing: bool) -> Optional[Tuple[str, int]]:
+        """The configured (host, port) for server modules, None otherwise."""
+        port = self._get_server_port(testing)
+        host = self._get_server_host(testing)
+        if port is None or host is None:
+            return None
+        return host, port
+
     def _probe_external_server(self, testing: bool, timeout: float = 0.2) -> bool:
         # Reprobe an adopted endpoint without config/environment lookup: callers
         # such as Manager.start may hold _notify_lock during is_alive().
@@ -896,6 +917,7 @@ class Manager:
         # Names claimed for spawn so two callers cannot both Popen after
         # releasing _notify_lock.
         self._starting: Dict[str, Tuple[Module, object]] = {}
+        self._status_errors: Set[Module] = set()
 
         self.discover_modules()
 
@@ -918,8 +940,24 @@ class Manager:
             if m not in self.modules:
                 self.modules.append(m)
 
+    def get_module_status(self, module: Module) -> Optional[bool]:
+        """Poll liveness, logging only once until either status poll succeeds."""
+        try:
+            alive = module.is_alive()
+        except Exception:
+            if module not in self._status_errors:
+                logger.exception(f"Failed to check status of module {module.name}")
+                self._status_errors.add(module)
+            # Unknown status is not a crash, nor a reason to skip others.
+            return None
+        self._status_errors.discard(module)
+        return alive
+
     def get_unexpected_stops(self) -> List[Module]:
-        return list(filter(lambda x: x.started and not x.is_alive(), self.modules))
+        return [
+            module for module in self.modules
+            if module.started and self.get_module_status(module) is False
+        ]
 
     def resolve(self, module_name: str) -> Optional[Module]:
         """The module that ``start``/``autostart`` runs for ``module_name``.
