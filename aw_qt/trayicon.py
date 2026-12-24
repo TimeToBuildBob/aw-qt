@@ -18,6 +18,7 @@ from PyQt6.QtGui import QAction, QIcon
 from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PyQt6.QtWidgets import (
     QApplication,
+    QDialog,
     QMenu,
     QMessageBox,
     QPushButton,
@@ -26,7 +27,12 @@ from PyQt6.QtWidgets import (
 )
 
 from . import autostart
-from .config import child_environment, dashboard_auth, persist_module_autostart
+from .config import (
+    SERVER_MODULES,
+    child_environment,
+    dashboard_auth,
+    persist_module_autostart,
+)
 from .manager import (
     NOTIFY_MODULE,
     NOTIFY_SETTINGS_KEY,
@@ -37,13 +43,58 @@ from .manager import (
     write_notify_enabled,
 )
 from .profile import DEFAULT_PROFILE, TESTING_PROFILE
+from .serverport import bind_error, describe_bind_error
 
 logger = logging.getLogger(__name__)
+
+
+_BUNDLED_QT_ENV_KEYS = (
+    "QT_PLUGIN_PATH",
+    "QT_QPA_PLATFORM_PLUGIN_PATH",
+)
+
+
+def _bundle_root() -> Optional[Path]:
+    if not getattr(sys, "frozen", False):
+        return None
+    meipass = getattr(sys, "_MEIPASS", None)
+    try:
+        if meipass:
+            return Path(meipass).resolve()
+        return Path(sys.executable).resolve().parent
+    except OSError:
+        return None
+
+
+def _is_within(path_str: str, root: Path) -> bool:
+    try:
+        resolved = Path(path_str).resolve()
+    except OSError:
+        return False
+    return resolved == root or root in resolved.parents
+
+
+def _strip_bundled_qt_env(env: Dict[str, str], bundle_root: Path) -> None:
+    """Remove Qt plugin paths pointing into a frozen PyInstaller bundle."""
+    for key in _BUNDLED_QT_ENV_KEYS:
+        raw = env.get(key)
+        if raw is None:
+            continue
+        kept = [
+            entry
+            for entry in raw.split(os.pathsep)
+            if entry and not _is_within(entry, bundle_root)
+        ]
+        if kept:
+            env[key] = os.pathsep.join(kept)
+        else:
+            env.pop(key, None)
 
 
 def get_env() -> Dict[str, str]:
     """
     Necessary for xdg-open to work properly when PyInstaller overrides LD_LIBRARY_PATH
+    and Qt plugin paths.
 
     https://github.com/ActivityWatch/activitywatch/issues/208#issuecomment-417346407
     """
@@ -55,8 +106,7 @@ def get_env() -> Dict[str, str]:
         for key in (
             "LD_LIBRARY_PATH",
             "LD_LIBRARY_PATH_ORIG",
-            "QT_PLUGIN_PATH",
-            "QT_QPA_PLATFORM_PLUGIN_PATH",
+            *_BUNDLED_QT_ENV_KEYS,
         ):
             env.pop(key, None)
         return env
@@ -68,6 +118,13 @@ def get_env() -> Dict[str, str]:
         # This happens when LD_LIBRARY_PATH was not set.
         # Remove the env var as a last resort:
         env.pop(lp_key, None)
+    # Non-AppImage PyInstaller bundles (e.g. .zip, .deb, AUR) also point
+    # QT_PLUGIN_PATH into the bundle via PyInstaller's PyQt6 runtime hook.
+    # System Qt6 openers like KDE Plasma 6's kde-open crash (SIGSEGV) if they
+    # load the bundle's older Qt6 plugins against the host's newer Qt6 libraries.
+    bundle_root = _bundle_root()
+    if bundle_root is not None:
+        _strip_bundled_qt_env(env, bundle_root)
     return env
 
 
@@ -554,6 +611,42 @@ class TrayIcon(QSystemTrayIcon):
 
         self.setContextMenu(menu)
 
+        def read_module_log(module: Module) -> str:
+            try:
+                return module.read_log(self.testing)
+            except (OSError, UnicodeError):
+                logger.exception(f"Failed to read log for module {module.name}")
+                return "Unable to read the module log. See the aw-qt log for details."
+
+        def show_restart_warning(text: str) -> None:
+            error_box = QMessageBox(self._parent)
+            error_box.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
+            error_box.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+            error_box.setIcon(QMessageBox.Icon.Warning)
+            error_box.setText(text)
+            error_box.show()
+
+        def restart_manually(module: Module) -> None:
+            self._restart_timestamps.pop(module, None)
+            # Unknown status (None) must not replace the only process
+            # handle, nor be reported as a failed launch.
+            status = self.manager.get_module_status(module)
+            if status is None:
+                show_restart_warning(
+                    f"Could not check whether module {module.name} is running,"
+                    " so it was not restarted. See the aw-qt log for details."
+                )
+                return
+            if status:
+                return
+            try:
+                self.manager.restart(module)
+            except Exception as exc:
+                # Still unlaunchable: an exception escaping this Qt slot
+                # would abort the tray. Say why instead.
+                logger.exception(f"Failed to restart module {module.name}")
+                show_restart_warning(f"Could not start module {module.name}: {exc}")
+
         def show_module_failed_dialog(
             module: Module, launch_error: Optional[Exception] = None
         ) -> None:
@@ -573,45 +666,26 @@ class TrayIcon(QSystemTrayIcon):
             )
             if launch_error is not None:
                 box.setInformativeText(f"Could not restart module: {launch_error}")
-            try:
-                log = module.read_log(self.testing)
-            except (OSError, UnicodeError):
-                logger.exception(f"Failed to read log for module {module.name}")
-                log = "Unable to read the module log. See the aw-qt log for details."
-            box.setDetailedText(log)
+            box.setDetailedText(read_module_log(module))
 
             restart_button = QPushButton("Restart", box)
+            restart_button.clicked.connect(lambda: restart_manually(module))
+            box.addButton(restart_button, QMessageBox.ButtonRole.AcceptRole)
+            box.setStandardButtons(QMessageBox.StandardButton.Cancel)
 
-            def show_restart_warning(text: str) -> None:
-                error_box = QMessageBox(self._parent)
-                error_box.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
-                error_box.setTextFormat(QtCore.Qt.TextFormat.PlainText)
-                error_box.setIcon(QMessageBox.Icon.Warning)
-                error_box.setText(text)
-                error_box.show()
+            box.show()
 
-            def on_manual_restart() -> None:
-                self._restart_timestamps.pop(module, None)
-                # Unknown status (None) must not replace the only process
-                # handle, nor be reported as a failed launch.
-                status = self.manager.get_module_status(module)
-                if status is None:
-                    show_restart_warning(
-                        f"Could not check whether module {module.name} is running,"
-                        " so it was not restarted. See the aw-qt log for details."
-                    )
-                    return
-                if status:
-                    return
-                try:
-                    self.manager.restart(module)
-                except Exception as exc:
-                    # Still unlaunchable: an exception escaping this Qt slot
-                    # would abort the tray. Say why instead.
-                    logger.exception(f"Failed to restart module {module.name}")
-                    show_restart_warning(f"Could not start module {module.name}: {exc}")
+        def show_server_port_unavailable_dialog(
+            module: Module, host: str, port: int, err: OSError
+        ) -> None:
+            box = QMessageBox(self._parent)
+            box.setIcon(QMessageBox.Icon.Critical)
+            box.setText(f"{module.name} can't start: {host}:{port} is unavailable")
+            box.setInformativeText(describe_bind_error(port, err))
+            box.setDetailedText(read_module_log(module))
 
-            restart_button.clicked.connect(on_manual_restart)
+            restart_button = QPushButton("Restart", box)
+            restart_button.clicked.connect(lambda: restart_manually(module))
             box.addButton(restart_button, QMessageBox.ButtonRole.AcceptRole)
             box.setStandardButtons(QMessageBox.StandardButton.Cancel)
 
@@ -654,6 +728,29 @@ class TrayIcon(QSystemTrayIcon):
                 # repeated failure. Mirrors the manual toggle/restart paths.
                 self._restart_timestamps.pop(module, None)
                 return
+            # An ActivityWatch server that answers on the port is no obstacle:
+            # started by systemd or left over, and only busy for a moment when
+            # it was last asked. The restart below adopts it again.
+            if module.name in SERVER_MODULES and not module._probe_external_server(
+                self.testing, timeout=1.0
+            ):
+                address = module.get_server_address(self.testing)
+                if address is not None:
+                    host, port = address
+                    port_err = bind_error(port, host=host)
+                    if port_err is not None:
+                        logger.error(
+                            f"{module.name} cannot bind {host}:{port}: {port_err}"
+                        )
+                        try:
+                            show_server_port_unavailable_dialog(
+                                module, host, port, port_err
+                            )
+                        finally:
+                            # Clear this crash even if the dialog cannot be shown.
+                            module.stop()
+                            self._restart_timestamps.pop(module, None)
+                        return
             recent = self._recent_restart_count(module)
             if recent < self.MAX_AUTO_RESTARTS:
                 logger.info(
@@ -757,7 +854,14 @@ class TrayIcon(QSystemTrayIcon):
                 add_module_menuitem(module)
 
 
+# Set by exit(). QApplication.quit() does nothing until app.exec() runs, so a
+# SIGTERM/SIGINT during the system-tray wait or its error dialog in run() would
+# stop the modules but leave aw-qt running, holding its single-instance lock.
+_quit_requested = False
+
+
 def exit(manager: Manager) -> None:
+    global _quit_requested
     # TODO: Do cleanup actions
     # TODO: Save state for resume
     print("Shutdown initiated, stopping all services...")
@@ -765,7 +869,31 @@ def exit(manager: Manager) -> None:
     # Terminate entire process group, just in case.
     # os.killpg(0, signal.SIGINT)
 
+    _quit_requested = True
+    _end_event_loops()
+
+
+def _end_event_loops() -> None:
+    # A modal dialog (e.g. the "no system tray" error) runs its own event loop;
+    # end it so run() can return.
+    modal = QApplication.activeModalWidget()
+    if isinstance(modal, QDialog):
+        modal.reject()
+    elif modal is not None:
+        modal.close()
     QApplication.quit()
+
+
+def _honour_pending_quit() -> None:
+    """Scheduled with a 0 ms timer before a blocking event loop starts.
+
+    A signal handled after the last ``_quit_requested`` check but before the
+    loop runs would otherwise be lost: QApplication.quit() is a no-op outside
+    a running loop and there is no modal dialog to reject yet. The timer fires
+    once the loop (the dialog's or app.exec()'s) is running, and ends it.
+    """
+    if _quit_requested:
+        _end_event_loops()
 
 
 def run(
@@ -775,6 +903,8 @@ def run(
     profile: str = DEFAULT_PROFILE,
     persist_toggles: bool = True,
 ) -> Any:
+    global _quit_requested
+    _quit_requested = False  # scope it to this run: exit() may have run earlier
     logger.info("Creating trayicon...")
     # print(QIcon.themeSearchPaths())
 
@@ -823,15 +953,22 @@ def run(
             time.sleep(1)
             # Process events so Qt can detect tray availability changes
             app.processEvents()
+            if _quit_requested:
+                return 0
             if QSystemTrayIcon.isSystemTrayAvailable():
                 logger.info(f"System tray became available after {i + 1}s")
                 break
         else:
+            if _quit_requested:
+                return 0
+            QtCore.QTimer.singleShot(0, _honour_pending_quit)
             QMessageBox.critical(
                 widget,
                 "Systray",
                 "I couldn't detect any system tray on this system. Either get one or run the ActivityWatch modules from the console.",
             )
+            if _quit_requested:
+                return 0
             sys.exit(1)
 
     if sys.platform == "darwin":
@@ -861,5 +998,8 @@ def run(
     QApplication.setQuitOnLastWindowClosed(False)
 
     logger.info("Initialized aw-qt and trayicon successfully")
+    if _quit_requested:
+        return 0  # signalled while the tray was being set up
+    QtCore.QTimer.singleShot(0, _honour_pending_quit)
     # Run the application, blocks until quit
     return app.exec()
