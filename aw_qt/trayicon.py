@@ -9,7 +9,7 @@ import threading
 import time
 import webbrowser
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from urllib.parse import urlencode
 
 import aw_core
@@ -42,9 +42,53 @@ from .profile import DEFAULT_PROFILE, TESTING_PROFILE
 logger = logging.getLogger(__name__)
 
 
+_BUNDLED_QT_ENV_KEYS = (
+    "QT_PLUGIN_PATH",
+    "QT_QPA_PLATFORM_PLUGIN_PATH",
+)
+
+
+def _bundle_root() -> Optional[Path]:
+    if not getattr(sys, "frozen", False):
+        return None
+    meipass = getattr(sys, "_MEIPASS", None)
+    try:
+        if meipass:
+            return Path(meipass).resolve()
+        return Path(sys.executable).resolve().parent
+    except OSError:
+        return None
+
+
+def _is_within(path_str: str, root: Path) -> bool:
+    try:
+        resolved = Path(path_str).resolve()
+    except OSError:
+        return False
+    return resolved == root or root in resolved.parents
+
+
+def _strip_bundled_qt_env(env: Dict[str, str], bundle_root: Path) -> None:
+    """Remove Qt plugin paths pointing into a frozen PyInstaller bundle."""
+    for key in _BUNDLED_QT_ENV_KEYS:
+        raw = env.get(key)
+        if raw is None:
+            continue
+        kept = [
+            entry
+            for entry in raw.split(os.pathsep)
+            if entry and not _is_within(entry, bundle_root)
+        ]
+        if kept:
+            env[key] = os.pathsep.join(kept)
+        else:
+            env.pop(key, None)
+
+
 def get_env() -> Dict[str, str]:
     """
     Necessary for xdg-open to work properly when PyInstaller overrides LD_LIBRARY_PATH
+    and Qt plugin paths.
 
     https://github.com/ActivityWatch/activitywatch/issues/208#issuecomment-417346407
     """
@@ -56,8 +100,7 @@ def get_env() -> Dict[str, str]:
         for key in (
             "LD_LIBRARY_PATH",
             "LD_LIBRARY_PATH_ORIG",
-            "QT_PLUGIN_PATH",
-            "QT_QPA_PLATFORM_PLUGIN_PATH",
+            *_BUNDLED_QT_ENV_KEYS,
         ):
             env.pop(key, None)
         return env
@@ -69,6 +112,13 @@ def get_env() -> Dict[str, str]:
         # This happens when LD_LIBRARY_PATH was not set.
         # Remove the env var as a last resort:
         env.pop(lp_key, None)
+    # Non-AppImage PyInstaller bundles (e.g. .zip, .deb, AUR) also point
+    # QT_PLUGIN_PATH into the bundle via PyInstaller's PyQt6 runtime hook.
+    # System Qt6 openers like KDE Plasma 6's kde-open crash (SIGSEGV) if they
+    # load the bundle's older Qt6 plugins against the host's newer Qt6 libraries.
+    bundle_root = _bundle_root()
+    if bundle_root is not None:
+        _strip_bundled_qt_env(env, bundle_root)
     return env
 
 
@@ -121,13 +171,15 @@ def open_url(url: str) -> None:
     webbrowser.open(url)
 
 
+# Log, don't print, in tray actions: once the terminal that started aw-qt has been
+# closed, print() raises OSError and the action would stop right there.
 def open_webui(root_url: str) -> None:
-    print("Opening dashboard")
+    logger.info("Opening dashboard")
     open_url(root_url)
 
 
 def open_apibrowser(root_url: str) -> None:
-    print("Opening api browser")
+    logger.info("Opening api browser")
     open_url(root_url + "/api")
 
 
@@ -136,7 +188,7 @@ SUPPORT_URL = "https://activitywatch.net/go/?src=qt-tray"
 
 
 def open_support() -> None:
-    print("Opening support page")
+    logger.info("Opening support page")
     open_url(SUPPORT_URL)
 
 
@@ -701,7 +753,7 @@ def exit(manager: Manager) -> None:
     global _quit_requested
     # TODO: Do cleanup actions
     # TODO: Save state for resume
-    print("Shutdown initiated, stopping all services...")
+    logger.info("Shutdown initiated, stopping all services...")
     manager.stop_all()
     # Terminate entire process group, just in case.
     # os.killpg(0, signal.SIGINT)
@@ -739,7 +791,7 @@ def run(
     port: Optional[int] = None,
     profile: str = DEFAULT_PROFILE,
     persist_toggles: bool = True,
-    startup_notice: Optional[str] = None,
+    startup_notice: Optional[Tuple[str, Callable[[], None]]] = None,
 ) -> Any:
     global _quit_requested
     _quit_requested = False  # scope it to this run: exit() may have run earlier
@@ -833,17 +885,23 @@ def run(
     # See: https://github.com/ActivityWatch/aw-qt/issues/112
     trayIcon.setToolTip(trayIcon.toolTip())
     if startup_notice:
-        # Defer until app.exec() is running so the platform tray backend is ready
-        # to display it.
-        QtCore.QTimer.singleShot(
-            0,
-            lambda: trayIcon.showMessage(
+        text, mark_seen = startup_notice
+
+        def show_startup_notice() -> None:
+            # Where the tray cannot show messages nobody has seen it; keep it.
+            if not QSystemTrayIcon.supportsMessages():
+                return
+            trayIcon.showMessage(
                 "ActivityWatch",
-                startup_notice,
+                text,
                 QSystemTrayIcon.MessageIcon.Information,
                 10000,
-            ),
-        )
+            )
+            mark_seen()
+
+        # Defer until app.exec() is running so the platform tray backend is ready
+        # to display it.
+        QtCore.QTimer.singleShot(0, show_startup_notice)
 
     QApplication.setQuitOnLastWindowClosed(False)
 

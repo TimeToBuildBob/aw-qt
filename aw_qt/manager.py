@@ -62,6 +62,10 @@ SUPPORTER_SETTINGS_KEY = "supporter"
 # the server answers (or after the wait times out).
 SERVER_DEPENDENT_MODULES = {"aw-sync"}
 
+# How long Module.stop() waits for a module to exit after terminate() before it
+# kills it. Long enough for a server to finish writing to its database.
+MODULE_STOP_TIMEOUT = 10.0
+
 
 def _select_wayland_watcher(available_names: Set[str]) -> Optional[str]:
     """Return the first available Wayland watcher implementation, if any."""
@@ -658,8 +662,10 @@ class Module:
     def stop(self) -> None:
         """
         Stops a module, and waits until it terminates.
+
+        A module that hasn't exited ``MODULE_STOP_TIMEOUT`` seconds after
+        terminate() is killed, so one that ignores SIGTERM can't hang shutdown.
         """
-        # TODO: What if a module doesn't stop? Add timeout to p.wait() and then do a p.kill() if timeout is hit
         if not self.started:
             logger.warning(
                 f"Tried to stop module {self.name}, but it hasn't been started"
@@ -686,7 +692,15 @@ class Module:
                 self._process.terminate()
             logger.debug(f"Waiting for module {self.name} to shut down")
             if self._process:
-                self._process.wait()
+                try:
+                    self._process.wait(timeout=MODULE_STOP_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    logger.warning(
+                        f"Module {self.name} didn't stop within "
+                        f"{MODULE_STOP_TIMEOUT:g}s, killing it"
+                    )
+                    self._process.kill()
+                    self._process.wait()
             logger.info(f"Stopped module {self.name}")
 
         assert not self.is_alive()
@@ -801,6 +815,8 @@ class Manager:
         # Set once shutdown begins so a late autostart thread cannot start
         # aw-notify after stop_all() has already run.
         self._shutting_down = False
+        # Thread currently between "launch admitted" and "handle published".
+        self._launch_thread: Optional[int] = None
         self._pending_autostart: Dict[str, object] = {}
         # Names claimed for spawn so two callers cannot both Popen after
         # releasing _notify_lock.
@@ -886,9 +902,13 @@ class Manager:
                     not self._shutting_down
                     and self._starting.get(module.name) is request
                 )
+                if allowed:
+                    self._launch_thread = threading.get_ident()
                 try:
                     yield allowed
                 finally:
+                    if allowed:
+                        self._launch_thread = None
                     # A main-thread signal handler may reenter the RLock while
                     # Popen is running. Retire a handle published after that stop.
                     if allowed and (
@@ -1134,6 +1154,16 @@ class Manager:
             for m in self.modules:
                 if m.name == NOTIFY_MODULE and m.started:
                     m.stop()
+
+    def defer_exit_if_launching(self) -> bool:
+        """Called from a signal handler: is this thread mid-launch?
+
+        Exiting between ``Popen`` returning and ``Module.started`` being set
+        would orphan the child: ``stop()`` is a no-op on a module that is not
+        yet marked started. In that window the caller must return instead of
+        exiting, and exit once the launch has retired its child.
+        """
+        return self._launch_thread == threading.get_ident()
 
     def stop_all(self) -> None:
         with self._notify_lock:
