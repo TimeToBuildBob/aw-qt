@@ -3,7 +3,8 @@ on: push
 permissions: {contents: read}
 jobs:
   probe:
-    runs-on: macos-15
+    strategy: {fail-fast: false, matrix: {os: [macos-15-intel, macos-15]}}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     env: {QT_QPA_PLATFORM: offscreen}
     steps:
