@@ -41,6 +41,11 @@ def _log_modules(modules: List["Module"]) -> None:
         logger.debug(f" - {m.name} at {m.path}")
 
 
+# The watcher the Linux bundle ships for Wayland: third-party, with its own CLI
+# and config (https://github.com/2e3s/awatcher).
+AWATCHER_MODULE = "aw-awatcher"
+AWATCHER_DEFAULT_PORT = 5600
+
 # aw-notify is opt-in: it is started only when the shared server-side setting
 # `aw-notify` has `enabled: true` (ActivityWatch/activitywatch#1435).
 NOTIFY_MODULE = "aw-notify"
@@ -56,6 +61,10 @@ SUPPORTER_SETTINGS_KEY = "supporter"
 # if it starts before aw-server listens, so at login it is started only once
 # the server answers (or after the wait times out).
 SERVER_DEPENDENT_MODULES = {"aw-sync"}
+
+# How long Module.stop() waits for a module to exit after terminate() before it
+# kills it. Long enough for a server to finish writing to its database.
+MODULE_STOP_TIMEOUT = 10.0
 
 
 def _select_wayland_watcher(available_names: Set[str]) -> Optional[str]:
@@ -432,6 +441,8 @@ class Module:
         self._process: Optional[subprocess.Popen[str]] = None
         self._last_process: Optional[subprocess.Popen[str]] = None
         self.dashboard_endpoint: Optional[Tuple[str, str, int]] = None
+        # The port aw-qt's server uses, set by Manager.autostart.
+        self.server_port: Optional[int] = None
         self._external_server: bool = False  # True if we detected an already-running server
         self._external_server_testing: bool = False
         self._external_server_port: Optional[int] = None
@@ -586,9 +597,9 @@ class Module:
             return
 
         exec_cmd = [str(self.path)]
-        if testing:
+        if testing and self.name != AWATCHER_MODULE:
             exec_cmd.append("--testing")
-        from .config import _spawn_env_lock, dashboard_auth
+        from .config import _read_server_port, _spawn_env_lock, dashboard_auth
         from .profile import profile_from_env
 
         endpoint = None
@@ -606,6 +617,13 @@ class Module:
                     # changes between this read and the child's startup read.
                     exec_cmd.extend(["--host", address, "--port", str(port)])
                     endpoint = (profile, address, port)
+            elif self.name == AWATCHER_MODULE:
+                # awatcher has its own config and knows neither profiles nor
+                # --testing, so it would record into the default instance. At its
+                # own default port, leave any custom awatcher config in charge.
+                port = self.server_port or _read_server_port(profile_from_env(testing))
+                if port != AWATCHER_DEFAULT_PORT:
+                    exec_cmd.extend(["--port", str(port)])
         # logger.debug("Running: {}".format(exec_cmd))
 
         # Don't display a console window on Windows
@@ -639,8 +657,10 @@ class Module:
     def stop(self) -> None:
         """
         Stops a module, and waits until it terminates.
+
+        A module that hasn't exited ``MODULE_STOP_TIMEOUT`` seconds after
+        terminate() is killed, so one that ignores SIGTERM can't hang shutdown.
         """
-        # TODO: What if a module doesn't stop? Add timeout to p.wait() and then do a p.kill() if timeout is hit
         if not self.started:
             logger.warning(
                 f"Tried to stop module {self.name}, but it hasn't been started"
@@ -667,7 +687,15 @@ class Module:
                 self._process.terminate()
             logger.debug(f"Waiting for module {self.name} to shut down")
             if self._process:
-                self._process.wait()
+                try:
+                    self._process.wait(timeout=MODULE_STOP_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    logger.warning(
+                        f"Module {self.name} didn't stop within "
+                        f"{MODULE_STOP_TIMEOUT:g}s, killing it"
+                    )
+                    self._process.kill()
+                    self._process.wait()
             logger.info(f"Stopped module {self.name}")
 
         assert not self.is_alive()
@@ -964,6 +992,10 @@ class Manager:
         once the server answers; that thread is returned (for tests).
         """
         # NOTE: Currently impossible to autostart a system module if a bundled module with the same name exists
+
+        if port is not None:
+            for module in self.modules:
+                module.server_port = port
 
         # On Wayland, transparently swap aw-watcher-window / aw-watcher-afk for
         # aw-watcher-window-wayland before validating the final list.
