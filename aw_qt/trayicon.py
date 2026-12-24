@@ -1,3 +1,4 @@
+import atexit
 import json
 import logging
 import os
@@ -832,6 +833,37 @@ def _honour_pending_quit() -> None:
         _end_event_loops()
 
 
+_QT_LOG_LEVELS = {
+    QtCore.QtMsgType.QtDebugMsg: logging.DEBUG,
+    QtCore.QtMsgType.QtInfoMsg: logging.INFO,
+    QtCore.QtMsgType.QtWarningMsg: logging.WARNING,
+}
+
+
+def _handle_qt_message(
+    manager: Manager, msg_type: QtCore.QtMsgType, message: Optional[str]
+) -> None:
+    """Log what Qt reports, and stop the modules if it is about to end aw-qt.
+
+    Qt calls C's exit() when the X server goes away (logout, crash), and abort()
+    after a fatal message (no display, or a library missing). Both skip all
+    Python cleanup. The server would keep running, and the next aw-qt would take
+    it for one that is managed elsewhere and never stop it, not even on Quit.
+    """
+    logger.log(_QT_LOG_LEVELS.get(msg_type, logging.ERROR), "Qt: %s", message)
+    if msg_type == QtCore.QtMsgType.QtFatalMsg or (
+        message and "Did the X11 server die?" in message
+    ):
+        try:
+            # The session often sends SIGTERM at the same moment. exit() would then
+            # interrupt the wait for a module and deadlock in a second one.
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+        except ValueError:
+            pass  # Qt reported this from another thread than the main one
+        manager.stop_all()
+
+
 def run(
     manager: Manager,
     testing: bool = False,
@@ -843,6 +875,15 @@ def run(
     _quit_requested = False  # scope it to this run: exit() may have run earlier
     logger.info("Creating trayicon...")
     # print(QIcon.themeSearchPaths())
+
+    # The modules run already, and Qt can end aw-qt from here on
+    QtCore.qInstallMessageHandler(
+        lambda msg_type, _context, message: _handle_qt_message(
+            manager, msg_type, message
+        )
+    )
+    # Qt may still log while Python shuts down
+    atexit.register(QtCore.qInstallMessageHandler, None)
 
     app = QApplication(sys.argv)
 
