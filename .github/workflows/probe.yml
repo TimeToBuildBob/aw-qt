@@ -1,0 +1,28 @@
+name: Probe macOS Qt network
+on:
+  push:
+    branches: ['probe/**']
+jobs:
+  probe:
+    runs-on: macos-15
+    steps:
+    - uses: actions/checkout@v4
+      with: {submodules: recursive}
+    - uses: actions/setup-python@v5
+      with: {python-version: '3.9'}
+    - name: Install
+      run: |
+        pip install poetry
+        python -m venv venv && source venv/bin/activate && poetry install
+    - name: Network probe
+      run: source venv/bin/activate && python probe/net_probe.py
+    - name: Network probe with qt.network logging
+      run: source venv/bin/activate && QT_LOGGING_RULES='qt.network.*=true' python probe/net_probe.py 2>&1 | head -150
+    - name: Supporter tests as-is
+      run: source venv/bin/activate && python -m pytest -q tests/test_supporter_menu.py 2>&1 | tail -5 || true
+    - name: Supporter tests with root_url on 127.0.0.1
+      run: |
+        source venv/bin/activate
+        sed -i '' 's#http://localhost:{port}#http://127.0.0.1:{port}#' aw_qt/trayicon.py
+        grep -n 'root_url = ' aw_qt/trayicon.py
+        python -m pytest -q tests/test_supporter_menu.py 2>&1 | tail -5
