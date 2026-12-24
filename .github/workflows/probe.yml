@@ -1,0 +1,36 @@
+name: probe
+on: push
+permissions: {contents: read}
+jobs:
+  probe:
+    runs-on: macos-15
+    timeout-minutes: 15
+    env: {QT_QPA_PLATFORM: offscreen}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: probe}
+      - uses: actions/checkout@v4
+        with: {repository: TimeToBuildBob/aw-qt, ref: ci/make-test-runs-tests, path: aw-qt, submodules: recursive}
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.9"}
+      - run: pip install poetry && cd aw-qt && poetry install
+      - name: timings
+        run: cd aw-qt && poetry run python ../probe/probe.py
+      - name: tests as they are, with the reply error printed
+        if: always()
+        run: cd aw-qt && PYTHONPATH=../probe poetry run python -m pytest -p show_reply tests/test_supporter_menu.py -q -rA --tb=line --durations=20
+      - name: tests with the tray asking 127.0.0.1
+        if: always()
+        run: |
+          cd aw-qt
+          sed -i '' 's#http://localhost:{port}#http://127.0.0.1:{port}#' aw_qt/trayicon.py
+          git diff
+          PYTHONPATH=../probe poetry run python -m pytest -p show_reply tests/test_supporter_menu.py -q -rA --tb=line --durations=20
+      - name: tests with a 5 s limit
+        if: always()
+        run: |
+          cd aw-qt && git checkout aw_qt
+          sed -i '' 's#setTransferTimeout(500)#setTransferTimeout(5000)#; s#deadline.start(500)#deadline.start(5000)#' aw_qt/trayicon.py
+          sed -i '' 's#QDeadlineTimer(3000)#QDeadlineTimer(12000)#' tests/test_supporter_menu.py
+          git diff --stat
+          PYTHONPATH=../probe poetry run python -m pytest -p show_reply tests/test_supporter_menu.py -q -rA --tb=line --durations=20
