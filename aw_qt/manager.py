@@ -12,7 +12,7 @@ import urllib.request
 from pathlib import Path
 from glob import glob
 from time import monotonic, sleep
-from typing import Optional, List, Hashable, Set, Iterable, Dict, Tuple, Callable, ContextManager
+from typing import Optional, List, Hashable, Set, Iterable, Iterator, Dict, Tuple, Callable, ContextManager
 from contextlib import contextmanager, nullcontext
 
 import aw_core
@@ -261,11 +261,9 @@ def wait_for_server(port: int, timeout: float = 60.0, interval: float = 0.5) -> 
     deadline = monotonic() + timeout
     while True:
         try:
-            with urllib.request.urlopen(
-                f"http://localhost:{port}/api/0/info", timeout=1.0
-            ):
+            with _server_info(port, timeout=1.0):
                 return True
-        except (urllib.error.URLError, OSError):
+        except SERVER_INFO_ERRORS:
             pass
         if monotonic() >= deadline:
             return False
@@ -427,6 +425,36 @@ class _DashboardInfoSocket:
         return io.BufferedReader(_DashboardInfoReader(self.sock, self.deadline))
 
 
+@contextmanager
+def _server_info(port: int, timeout: float) -> Iterator[http.client.HTTPResponse]:
+    """The 200 response to GET /api/0/info from whatever listens on ``port``.
+
+    That may be any program, and the callers run on the Qt thread. ``timeout``
+    therefore covers the whole answer: urllib's restarts at every read, so a
+    listener that sends a byte now and then would freeze the tray. Raises one of
+    ``SERVER_INFO_ERRORS`` if the answer is late, not HTTP or not a 200.
+    """
+    conn = http.client.HTTPConnection("localhost", port, timeout=timeout)
+    try:
+        conn.connect()
+        # Not before connect(): Windows can use up the timeout on ::1 before it
+        # tries 127.0.0.1. connect() is bounded per address.
+        deadline = monotonic() + timeout
+        conn.request("GET", "/api/0/info")
+        with http.client.HTTPResponse(
+            _DashboardInfoSocket(conn.sock, deadline)  # type: ignore[arg-type]
+        ) as response:
+            response.begin()
+            if response.status != 200:
+                raise http.client.HTTPException(f"HTTP status {response.status}")
+            yield response
+    finally:
+        conn.close()
+
+
+SERVER_INFO_ERRORS = (OSError, http.client.HTTPException)
+
+
 def _server_data_roots(appname: str) -> Set[Path]:
     """Every per-user data root an aw-server could use for ``appname``.
 
@@ -478,11 +506,9 @@ def _listener_device_id(port: int, timeout: float = 5.0) -> Optional[str]:
     server of our own must get time to answer.
     """
     try:
-        with urllib.request.urlopen(
-            f"http://localhost:{port}/api/0/info", timeout=timeout
-        ) as response:
+        with _server_info(port, timeout) as response:
             info = json.loads(response.read(DASHBOARD_INFO_MAX_BYTES + 1))
-    except (OSError, ValueError, RecursionError, http.client.HTTPException):
+    except (*SERVER_INFO_ERRORS, ValueError, RecursionError):
         return None
     device_id = info.get("device_id") if isinstance(info, dict) else None
     return (device_id.strip() or None) if isinstance(device_id, str) else None
@@ -570,12 +596,10 @@ class Module:
             return False
 
         try:
-            with urllib.request.urlopen(
-                f"http://localhost:{port}/api/0/info", timeout=timeout
-            ):
+            with _server_info(port, timeout):
                 self._external_server_port = port
                 return True
-        except (urllib.error.URLError, OSError):
+        except SERVER_INFO_ERRORS:
             return False
 
     def _refusal_reason(self, port: int, testing: bool) -> Optional[str]:
