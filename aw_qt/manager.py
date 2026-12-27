@@ -5,6 +5,7 @@ import logging
 import threading
 import subprocess
 import platform
+import socket
 import http.client
 import io
 import urllib.error
@@ -563,7 +564,14 @@ class Module:
             return None
         return host, port
 
-    def _probe_external_server(self, testing: bool, timeout: float = 0.2) -> bool:
+    def _probe_external_server(
+        self, testing: bool, timeout: float = 0.2, busy_is_alive: bool = False
+    ) -> bool:
+        """Whether a server answers on the port.
+
+        With ``busy_is_alive``, one that takes the request but doesn't reply in
+        time counts too: slow, not gone. A stopped server refuses the connection.
+        """
         # Reprobe an adopted endpoint without config/environment lookup: callers
         # such as Manager.start may hold _notify_lock during is_alive().
         port = self._external_server_port if self._external_server else self._get_server_port(testing)
@@ -576,6 +584,11 @@ class Module:
             ):
                 self._external_server_port = port
                 return True
+        except socket.timeout:
+            # Waiting for the reply timed out. urllib wraps a timeout while
+            # connecting in URLError, and that proves nothing: on Windows, a
+            # closed port looks like that too.
+            return busy_is_alive
         except (urllib.error.URLError, OSError):
             return False
 
@@ -605,7 +618,7 @@ class Module:
         ):
             return self._external_server_probe_cache
 
-        alive = self._probe_external_server(testing)
+        alive = self._probe_external_server(testing, busy_is_alive=True)
         self._external_server_probe_cache = alive
         self._external_server_probe_cache_at = now
         return alive
