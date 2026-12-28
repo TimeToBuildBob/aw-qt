@@ -616,8 +616,9 @@ class TrayIcon(QSystemTrayIcon):
         else:
             box = QMessageBox(self._parent)
             box.setIcon(QMessageBox.Icon.Information)
-            box.setWindowTitle(title)
-            box.setText(text)
+            # Not the window title: macOS does not show it
+            box.setText(title)
+            box.setInformativeText(text)
             box.exec()
 
     def _open_dashboard(self) -> None:
