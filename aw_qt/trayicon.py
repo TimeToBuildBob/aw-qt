@@ -271,8 +271,9 @@ class TrayIcon(QSystemTrayIcon):
 
     # (probe sequence number, enabled), emitted from the autostart probe thread
     _autostart_probed = QtCore.pyqtSignal(int, bool)
-    # (enable_requested, error text), emitted from the autostart toggle thread
-    _autostart_toggle_finished = QtCore.pyqtSignal(bool, str)
+    # (enable_requested, error text, aw-tauri's entry removed), emitted from the
+    # autostart toggle thread
+    _autostart_toggle_finished = QtCore.pyqtSignal(bool, str, bool)
 
     def __init__(
         self,
@@ -561,15 +562,17 @@ class TrayIcon(QSystemTrayIcon):
 
         def apply_change() -> None:
             error = ""
+            replaced_tauri = False
             try:
                 if checked:
                     autostart.enable()
+                    replaced_tauri = autostart.take_over_from_tauri()
                 else:
                     autostart.disable()
             except autostart.AutostartError as e:
                 error = str(e)
             try:
-                self._autostart_toggle_finished.emit(checked, error)
+                self._autostart_toggle_finished.emit(checked, error, replaced_tauri)
             except RuntimeError:
                 pass  # tray already deleted
 
@@ -578,7 +581,9 @@ class TrayIcon(QSystemTrayIcon):
             target=apply_change, name="autostart-toggle", daemon=False
         ).start()
 
-    def _apply_autostart_toggle(self, checked: bool, error: str) -> None:
+    def _apply_autostart_toggle(
+        self, checked: bool, error: str, replaced_tauri: bool
+    ) -> None:
         """Show a failed change and always re-read the real state."""
         self._autostart_toggle_running = False
         if self._autostart_action is None:
@@ -594,6 +599,26 @@ class TrayIcon(QSystemTrayIcon):
         # Always reflect the real state, the toggle may have failed. The item
         # still shows what was asked for, so it stays disabled until the probe lands.
         self._refresh_autostart_action(force=True)
+        if replaced_tauri:
+            self._show_replaced_tauri_notice()
+
+    def _show_replaced_tauri_notice(self) -> None:
+        title = "ActivityWatch (Tauri) no longer starts at login"
+        text = (
+            "This app starts at login instead. With both, your time "
+            "would be counted twice. To go back, turn off "
+            '"Start at login" here and turn it on in the Tauri app.'
+        )
+        if QSystemTrayIcon.supportsMessages():
+            self.showMessage(
+                title, text, QSystemTrayIcon.MessageIcon.Information, 10000
+            )
+        else:
+            box = QMessageBox(self._parent)
+            box.setIcon(QMessageBox.Icon.Information)
+            box.setWindowTitle(title)
+            box.setText(text)
+            box.exec()
 
     def _open_dashboard(self) -> None:
         # Resolve at click time so rotating the key does not require a tray restart.
